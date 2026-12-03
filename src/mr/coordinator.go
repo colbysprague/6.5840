@@ -1,153 +1,107 @@
 package mr
 
 import (
-	"errors"
+	"encoding/json"
 	"log"
+	"net"
+	"net/http"
+	"net/rpc"
+	"os"
 	"sync"
 	"time"
 )
-import "net"
-import "os"
-import "net/rpc"
-import "net/http"
 
 type Coordinator struct {
-	// Your definitions here.
-	MapTasks    []Task
-	ReduceTasks []Task
-	Mrinfo      MRInfo
-	mtx         sync.Mutex
+	mu    sync.Mutex
+	Tasks map[TaskType][]Task
 }
 
-// Your code here -- RPC handlers for the worker to call.
+func (c *Coordinator) isMappingComplete() bool {
+	for _, task := range c.Tasks[Map] {
+		if task.Status != Complete {
+			return false
+		}
+	}
 
-//
-// an example RPC handler.
-//
-// the RPC argument and reply types are defined in rpc.go.
-//
-func (c *Coordinator) Example(args *ExampleArgs, reply *ExampleReply) error {
-	reply.Y = args.X + 1
-	return nil
+	return true
 }
 
-func (c *Coordinator) IsMapFinished() bool {
-	ret := true
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-	for _, task := range c.MapTasks {
-		if task.TaskType == MapTask {
-			if task.TaskStatus != Finished {
-				ret = false
+func (c *Coordinator) isReducingComplete() bool {
+	for _, task := range c.Tasks[Reduce] {
+		if task.Status != Complete {
+			return false
+		}
+	}
+
+	return true
+}
+
+func (c *Coordinator) GetTask(args *Args, reply *Reply) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if !c.isMappingComplete() {
+		for tasknum, task := range c.Tasks[Map] {
+			if task.Status == Todo || task.Status == Failed {
+				task.Status = Working
+				task.StartedAt = time.Now()
+				c.Tasks[Map][tasknum] = task
+
+				reply.Task = task
+				return nil
 			}
 		}
 	}
 
-	return ret
-}
+	if c.isMappingComplete() && !c.isReducingComplete() {
+		for tasknum, task := range c.Tasks[Reduce] {
+			if task.Status == Todo || task.Status == Failed {
+				task.Status = Working
+				task.StartedAt = time.Now()
+				c.Tasks[Reduce][tasknum] = task
 
-func (c *Coordinator) IsReduceFinished() bool {
-	ret := true
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-	for _, task := range c.ReduceTasks {
-		if task.TaskType == ReduceTask {
-			if task.TaskStatus != Finished {
-				ret = false
+				reply.Task = task
+				return nil
 			}
 		}
 	}
 
-	return ret
-}
-
-// Can be Map task or Reduce task
-func (c *Coordinator) GetUnassignedTask() Task {
-	c.mtx.Lock()
-	// Read MapTasks first, if all the map tasks are completed, then read ReduceTasks
-	for i, task := range c.MapTasks {
-		if task.TaskStatus == UnAssigned {
-			c.MapTasks[i].TaskStatus = Assigned
-			c.mtx.Unlock()
-			return task
+	if !c.Done() {
+		// pick up tasks that have died and reset the status so they may be restarted
+		for _, task := range c.Tasks[Map] {
+			c.resetStuckTask(task)
 		}
-	}
-	c.mtx.Unlock()
 
-	if c.IsMapFinished() {
-		c.mtx.Lock()
-		for i, task := range c.ReduceTasks {
-			if task.TaskStatus == UnAssigned {
-				c.ReduceTasks[i].TaskStatus = Assigned
-				c.mtx.Unlock()
-				return task
-			}
+		for _, task := range c.Tasks[Reduce] {
+			c.resetStuckTask(task)
 		}
-		c.mtx.Unlock()
-	}
-
-	return Task{TaskType: NoMoreTask}
-}
-
-// Assign a task to a worker
-func (c *Coordinator) AssignTask(args *ArgsType, reply *Task) error {
-	*reply = c.GetUnassignedTask()
-
-	if reply.TaskType == NoMoreTask {
-		return errors.New("NoMoreMapTaskOrReduceTask")
-		//return nil
+		reply.StillWorking = true
 	} else {
-		timer := time.NewTimer(10 * time.Second)
-		// 10s 之后将没有完成的task重置为UnAssigned并重新参与task分配
-		go func(c *Coordinator, task *Task) {
-			<-timer.C
-			c.mtx.Lock()
-			defer c.mtx.Unlock()
-			if reply.TaskType == MapTask && c.MapTasks[reply.TaskIndex].TaskStatus == Assigned {
-				c.MapTasks[reply.TaskIndex].TaskStatus = UnAssigned
-			} else if reply.TaskType == ReduceTask && c.ReduceTasks[reply.TaskIndex].TaskStatus == Assigned {
-				c.ReduceTasks[reply.TaskIndex].TaskStatus = UnAssigned
-			}
-		}(c, reply)
-
-		return nil
-	}
-}
-
-// Update task status to Finished
-func (c *Coordinator) UpdateTaskStatus(args *TaskFinishArgs, reply *TaskFinishReply) error {
-	c.mtx.Lock()
-	defer c.mtx.Unlock()
-
-	if args.TaskType == MapTask {
-		for i, task := range c.MapTasks {
-			if task.TaskIndex == args.TaskId {
-				c.MapTasks[i].TaskStatus = Finished
-				break
-			}
-		}
-	} else if args.TaskType == ReduceTask {
-		for i, task := range c.ReduceTasks {
-			if task.TaskIndex == args.TaskId {
-				c.ReduceTasks[i].TaskStatus = Finished
-				break
-			}
-		}
+		reply.StillWorking = false
 	}
 
 	return nil
 }
 
-func (c *Coordinator) GetMRInfo(args ArgsType, reply *MRInfo) error {
-	reply.MapNum = c.Mrinfo.MapNum
-	reply.ReduceNum = c.Mrinfo.ReduceNum
+func (c *Coordinator) resetStuckTask(task Task) {
+	if task.Status == Working && time.Since(task.StartedAt) > 10*time.Second {
+		task.Status = Failed
+		task.StartedAt = time.Time{}
+		c.Tasks[task.TaskType][task.TaskNumber] = task
+	}
+}
+
+func (c *Coordinator) CompleteTask(args *Args, reply *Reply) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	task := c.Tasks[args.Task.TaskType][args.Task.TaskNumber]
+	task.Status = Complete
+	c.Tasks[args.Task.TaskType][args.Task.TaskNumber] = task
 
 	return nil
 }
 
-//
 // start a thread that listens for RPCs from worker.go
-//
 func (c *Coordinator) server() {
 	rpc.Register(c)
 	rpc.HandleHTTP()
@@ -161,47 +115,50 @@ func (c *Coordinator) server() {
 	go http.Serve(l, nil)
 }
 
-//
 // main/mrcoordinator.go calls Done() periodically to find out
 // if the entire job has finished.
-//
 func (c *Coordinator) Done() bool {
-	ret := true
-
-	// Your code here.
-	for !(c.IsMapFinished() && c.IsReduceFinished()) {
-		time.Sleep(time.Second * 1)
-	}
-
-	return ret
+	return c.isMappingComplete() && c.isReducingComplete()
 }
 
-//
 // create a Coordinator.
 // main/mrcoordinator.go calls this function.
 // nReduce is the number of reduce tasks to use.
-//
 func MakeCoordinator(files []string, nReduce int) *Coordinator {
 	c := Coordinator{}
 
-	// Your code here.
-	c.Mrinfo.MapNum = len(files)
-	c.Mrinfo.ReduceNum = nReduce
-
-	// Add Map tasks
-	c.mtx.Lock()
-	for i, filename := range files {
-		task := Task{MapTask, filename, i, UnAssigned}
-		c.MapTasks = append(c.MapTasks, task)
+	c.Tasks = map[TaskType][]Task{
+		Map:    make([]Task, 0),
+		Reduce: make([]Task, 0),
 	}
 
-	// Add Reduce tasks
+	for idx := range files {
+		c.Tasks[Map] = append(c.Tasks[Map], Task{
+			Filename:   files[idx],
+			Status:     Todo,
+			TaskNumber: idx,
+			TaskType:   Map,
+			NReduce:    nReduce,
+		})
+	}
+
 	for i := 0; i < nReduce; i++ {
-		task := Task{ReduceTask, "", i, UnAssigned}
-		c.ReduceTasks = append(c.ReduceTasks, task)
+		c.Tasks[Reduce] = append(c.Tasks[Reduce], Task{
+			Filename:   "",
+			Status:     Todo,
+			TaskNumber: i,
+			TaskType:   Reduce,
+			NReduce:    nReduce,
+		})
 	}
-	c.mtx.Unlock()
 
 	c.server()
+	c.writeStateToFile()
 	return &c
+}
+
+func (c *Coordinator) writeStateToFile() {
+	data, _ := json.MarshalIndent(c.Tasks, "", "  ")
+	os.WriteFile("mr-state.tmp", data, 0644)
+	os.Rename("mr-state.tmp", "mr-state.json")
 }

@@ -8,67 +8,72 @@ package mr
 
 import (
 	"os"
+	"strconv"
 	"time"
 )
-import "strconv"
 
-//
-// example to show how to declare the arguments
-// and reply for an RPC.
-//
-
-type ExampleArgs struct {
-	X int
+type Args struct {
+	Task         Task
+	StillWorking bool
 }
 
-type ExampleReply struct {
-	Y int
+type Reply struct {
+	Task         Task
+	StillWorking bool
 }
 
 // Add your RPC definitions here.
-// Task info for worker
+
+type TaskType int
+
 const (
-	MapTask int = iota
-	ReduceTask
-	NoMoreTask
+	Map TaskType = iota
+	Reduce
+	Done
 )
 
-// Task status for coordinator
-const (
-	UnAssigned int = iota
-	Assigned
-	Finished
-)
-
-type MRInfo struct {
-	MapNum    int
-	ReduceNum int
+func (t TaskType) String() string {
+	switch t {
+	case Map:
+		return "Map"
+	case Reduce:
+		return "Reduce"
+	default:
+		return "Unknown"
+	}
 }
 
-type ArgsType struct {
+type FileStatus int
+
+const (
+	Todo FileStatus = iota
+	Working
+	Complete
+	Failed
+)
+
+func (f FileStatus) String() string {
+	switch f {
+	case Todo:
+		return "Todo"
+	case Working:
+		return "Working"
+	case Complete:
+		return "Complete"
+	case Failed:
+		return "Failed"
+	default:
+		return "Unknown"
+	}
 }
 
 type Task struct {
-	TaskType   int
-	FileName   string // for Map tasks
-	TaskIndex  int    // for both Map andReduce tasks
-	TaskStatus int    // for coordinator
-}
-
-type TaskManager struct {
-	Task  Task
-	Timer *time.Timer
-}
-
-type TaskFinishArgs struct {
-	TaskType int
-	TaskId   int
-}
-
-type TaskFinishReply struct {
-}
-
-type EmptyRequest struct {
+	Filename   string
+	Status     FileStatus
+	TaskNumber int
+	TaskType   TaskType
+	StartedAt  time.Time
+	NReduce    int
 }
 
 // Cook up a unique-ish UNIX-domain socket name
